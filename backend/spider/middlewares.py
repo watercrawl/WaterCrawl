@@ -83,11 +83,16 @@ class PlaywrightMiddleware:
                 data = response.json()
 
                 if data["status_code"] > 299:
-                    self.pubsub_service.send_feed(
-                        f"Playwright request failed for {request.url}: {data.get('error', 'Unknown error')}",
-                        feed_type="error",
+                    message = (
+                        f"Playwright request failed for {request.url} "
+                        f"(status {data['status_code']}): "
+                        f"{data.get('error') or 'Unknown error'}"
                     )
-                    raise None
+                    spider.logger.warning(message)
+                    self.pubsub_service.send_feed(message, feed_type="error")
+                    # The failure is already reported in the feed, so drop the
+                    # request; Scrapy still calls the request's errback.
+                    raise IgnoreRequest(message)
 
                 request.meta["playwright"] = True
                 request.meta["attachments"] = [

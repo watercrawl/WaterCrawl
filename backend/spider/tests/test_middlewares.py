@@ -1,11 +1,13 @@
 """Tests for spider downloader middlewares."""
 
-from unittest.mock import MagicMock
+from unittest.mock import AsyncMock, MagicMock
 
+import httpx
 import pytest
+from scrapy import Request
 from scrapy.exceptions import IgnoreRequest
 
-from spider.middlewares import LimitRequestsMiddleware
+from spider.middlewares import LimitRequestsMiddleware, PlaywrightMiddleware
 
 
 class TestLimitRequestsMiddleware:
@@ -49,3 +51,51 @@ class TestLimitRequestsMiddleware:
     def test_process_exception_returns_none(self):
         mw = LimitRequestsMiddleware(max_requests=1)
         assert mw.process_exception(MagicMock(), Exception(), MagicMock()) is None
+
+
+class TestPlaywrightMiddleware:
+    URL = "https://example.com/"
+
+    def _process(self, mocker, payload):
+        mocker.patch(
+            "spider.middlewares.httpx.AsyncClient.post",
+            new=AsyncMock(
+                return_value=httpx.Response(
+                    200,
+                    json=payload,
+                    request=httpx.Request("POST", "http://playwright/html"),
+                )
+            ),
+        )
+        self.pubsub = MagicMock()
+        mw = PlaywrightMiddleware(
+            helpers=MagicMock(timeout=15000),
+            pubsub_service=self.pubsub,
+            playwright_server="http://playwright",
+        )
+        return mw.process_request(Request(self.URL), MagicMock())
+
+    async def test_success_returns_rendered_response(self, mocker):
+        response = await self._process(
+            mocker, {"status_code": 200, "html": "<p>hi</p>"}
+        )
+        assert response.status == 200
+        assert response.text == "<p>hi</p>"
+        self.pubsub.send_feed.assert_not_called()
+
+    @pytest.mark.parametrize(
+        "error, expected",
+        [
+            ({"error": "Forbidden"}, "Forbidden"),
+            ({"error": None}, "Unknown error"),
+            ({}, "Unknown error"),
+        ],
+    )
+    async def test_target_error_status_ignores_request(self, mocker, error, expected):
+        """Regression: ``raise None`` surfaced as a TypeError in the feed (#228)."""
+        with pytest.raises(IgnoreRequest, match=rf"status 403\): {expected}"):
+            await self._process(mocker, {"status_code": 403, "html": "", **error})
+
+        self.pubsub.send_feed.assert_called_once()
+        assert self.pubsub.send_feed.call_args.kwargs["feed_type"] == "error"
+        assert expected in self.pubsub.send_feed.call_args.args[0]
